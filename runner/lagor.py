@@ -657,7 +657,9 @@ def run_media():
     out.mkdir(parents=True, exist_ok=True)
     tmp.mkdir(parents=True, exist_ok=True)
     h = int(o.get("height") or 0)
-    if o.get("mode") == "audio":
+    if o.get("format"):
+        spec = o["format"]                      # the exact quality picked after "Check"
+    elif o.get("mode") == "audio":
         spec = "ba/b"
     elif h:
         spec = f"bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
@@ -684,6 +686,77 @@ def run_media():
         msg = nice_error(err or f"yt-dlp stopped with code {rc}")
         raise UserError(msg, retry=not NO_RETRY.search(msg))
     return collect_output(out)
+
+
+def fsize(f, dur):
+    s = f.get("filesize") or f.get("filesize_approx")
+    if s:
+        return int(s)
+    tbr = f.get("tbr")
+    return int(tbr * 125 * dur) if tbr and dur else 0
+
+
+def media_options(info):
+    """The quality lists shown in the panel (same as the Ubuntu Lagor)."""
+    fmts = info.get("formats") or []
+    dur = info.get("duration") or 0
+    vids, auds = {}, {}
+    for f in fmts:
+        vc, ac = f.get("vcodec"), f.get("acodec")
+        if vc != "none":
+            h, fps = f.get("height") or 0, f.get("fps") or 0
+            key = (h, 1 if fps > 30 else 0, h or str(f.get("format_id")))
+            sc = (1 if f.get("ext") == "mp4" else 0,
+                  1 if str(f.get("protocol", "")).startswith("http") else 0, f.get("tbr") or 0)
+            if key not in vids or sc > vids[key][0]:
+                vids[key] = (sc, f)
+        elif ac != "none":
+            abr = int(f.get("abr") or f.get("tbr") or 0)
+            key = (abr, f.get("ext"), f.get("language"))
+            if key not in auds:
+                auds[key] = f
+    audio = []
+    for key in sorted(auds, key=lambda k: -k[0])[:12]:
+        f = auds[key]
+        lang = (" - " + str(f["language"])) if f.get("language") else ""
+        audio.append({"id": str(f["format_id"]), "size": fsize(f, dur),
+                      "label": "%s%s%s" % ("%dk" % key[0] if key[0] else "audio", " - " + str(f.get("ext") or ""), lang)})
+    video = []
+    for key in sorted(vids, key=lambda k: (-k[0], -k[1]) if isinstance(k[2], int) else (0, 0)):
+        f = vids[key][1]
+        h, fps = key[0], f.get("fps") or 0
+        res = ("%dp%s" % (h, "%d" % round(fps) if fps > 30 else "")) if h else str(f.get("resolution") or f.get("format_id"))
+        muxed = f.get("acodec") != "none" or not audio
+        video.append({"id": str(f["format_id"]), "size": fsize(f, dur), "muxed": muxed,
+                      "label": "%s - %s%s" % (res, f.get("ext") or "", " (with audio)" if muxed and audio else "")})
+    thumb = info.get("thumbnail") or ""
+    return {"title": info.get("title") or "video", "uploader": info.get("uploader") or "",
+            "duration": dur, "thumbnail": thumb if thumb.startswith("https://") else "", "video": video, "audio": audio}
+
+
+def run_media_probe(url):
+    hook("/hook/analysis", {"stage": "Reading the video information..."}, tries=1)
+    cmd = ytdlp_cmd() + ["--no-playlist", "--no-warnings", "-J"] + write_cookies(COOKIES) + ["--", url]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, errors="replace")
+    except subprocess.TimeoutExpired:
+        hook("/hook/fail", {"error": "Timed out while reading the link"})
+        return
+    if r.returncode != 0:
+        errs = [l for l in r.stderr.splitlines() if l.startswith("ERROR")]
+        msg = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*)?", "", errs[-1] if errs else (r.stderr.strip().splitlines() or ["Unknown error"])[-1])
+        hook("/hook/fail", {"error": nice_error(redact(msg))})
+        return
+    try:
+        info = json.loads(r.stdout)
+    except Exception:
+        hook("/hook/fail", {"error": "Could not read the video information"})
+        return
+    if info.get("entries"):
+        info = next((e for e in info["entries"] if e), info)
+    opts = media_options(info)
+    hook("/hook/analysis", {"status": "done", "info": opts, "title": opts["title"]}, tries=6)
+    log(f"probe done: {len(opts['video'])} video and {len(opts['audio'])} audio qualities")
 
 
 # ---------------------------------------------------------------- main
@@ -720,6 +793,9 @@ def main():
         mask(v)
     WORK.mkdir(parents=True, exist_ok=True)
 
+    if KIND == "mprobe":
+        run_media_probe(JOB["url"])
+        return
     if KIND == "analyze":
         import stream
         stream.CTX.update(hook=hook, log=log, mask=mask, cfg=CFG, ua=UA, work=WORK)
