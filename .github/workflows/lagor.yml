@@ -24,7 +24,7 @@ jobs:
         run: bash runner/setup.sh "$KIND"
 
       - name: Install Deno (needed by yt-dlp for YouTube)
-        if: contains(fromJSON('["yt","tw","st","analyze"]'), github.event.client_payload.kind)
+        if: contains(fromJSON('["yt","tw","mprobe","st","analyze"]'), github.event.client_payload.kind)
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
