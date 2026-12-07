@@ -50,7 +50,7 @@ DEADLINE = time.time() + 325 * 60          # GitHub stops the job at 340 minutes
 MiB = 1024 * 1024
 GiB = 1024 * MiB
 CHUNK = 19 * MiB                           # under the 20 MB limit of the Bot API getFile
-LINK_HOURS = 12
+KEEP_HOURS = 12                           # set from the panel (0 = keep until deleted)
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
@@ -307,7 +307,7 @@ def upload_file(path, folder, done_before, grand_total, meter):
         list(pool.map(send_one, range(n)))
     with ThreadPoolExecutor(8) as pool:
         paths = list(pool.map(lambda c: bot_call("getFile", {"file_id": c[0]})["file_path"], out))
-    exp = int(time.time() + LINK_HOURS * 3600)
+    exp = int(time.time() + KEEP_HOURS * 3600) if KEEP_HOURS else 4102444800
     manifest = {"v": 1, "n": name, "s": size, "c": CHUNK, "e": exp,
                 "p": [[p, c[0], c[2]] for p, c in zip(paths, out)]}
     mres = bot_call("sendDocument", {"chat_id": STORE, "disable_notification": "true",
@@ -761,7 +761,7 @@ def run_media_probe(url):
 
 # ---------------------------------------------------------------- main
 def main():
-    global JOB, CFG, BOT_TOKEN, STORE, COOKIES, REP
+    global JOB, CFG, BOT_TOKEN, STORE, COOKIES, REP, KEEP_HOURS
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     mask(KEY)
     mask(BASE)
@@ -787,6 +787,7 @@ def main():
         return
     JOB, CFG = r["job"], r.get("cfg") or {}
     BOT_TOKEN, STORE, COOKIES = r.get("bot_token") or "", str(r.get("store") or ""), r.get("cookies") or ""
+    KEEP_HOURS = int(r.get("keep_hours", 12) or 0)
     mask(BOT_TOKEN)
     mask(JOB.get("url"))
     for v in (JOB.get("opts") or {}).get("headers", {}).values():
