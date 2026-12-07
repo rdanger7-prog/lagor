@@ -1,0 +1,41 @@
+# Lagor - this file is written by the Cloudflare Worker (panel → Account → Setup). Do not edit.
+name: lagor
+run-name: lagor ${{ github.event.client_payload.kind }} ${{ github.event.client_payload.id }}
+
+on:
+  repository_dispatch:
+    types: [lagor]
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      KIND: ${{ github.event.client_payload.kind }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: runner
+
+      - name: Install tools
+        run: bash runner/setup.sh "$KIND"
+
+      - name: Install Deno (needed by yt-dlp for YouTube)
+        if: contains(fromJSON('["yt","tw","st","analyze"]'), github.event.client_payload.kind)
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Download and upload
+        env:
+          LAGOR_KEY: ${{ secrets.LAGOR_KEY }}
+        run: python3 runner/lagor.py
+
+      - name: Report failure
+        if: failure()
+        env:
+          LAGOR_KEY: ${{ secrets.LAGOR_KEY }}
+        run: python3 runner/lagor.py failed
