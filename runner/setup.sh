@@ -10,7 +10,7 @@ APT_PKGS=""
 case "$KIND" in
   ping)        exit 0 ;;
   dl|tr)       command -v aria2c >/dev/null || APT_PKGS="aria2" ;;
-  yt|tw)       PIP_PKGS="requests yt-dlp[default]"
+  yt|tw|mprobe) PIP_PKGS="requests yt-dlp[default]"
                command -v ffmpeg >/dev/null || APT_PKGS="ffmpeg" ;;
   st|analyze)  PIP_PKGS="requests yt-dlp[default,curl-cffi] playwright"
                command -v ffmpeg >/dev/null || APT_PKGS="ffmpeg" ;;
