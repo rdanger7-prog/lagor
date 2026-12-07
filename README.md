@@ -1,1 +1,1 @@
-# lagor
+# lagor pro
