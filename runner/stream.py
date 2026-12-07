@@ -93,6 +93,8 @@ JS_SRC = """() => Array.from(document.querySelectorAll('video[src],video source[
 JS_PROBE = """async (u) => { try { const r = await fetch(u, {headers: {Range: 'bytes=0-0'}, cache: 'no-store'});
   const cr = r.headers.get('content-range'); try { r.body && r.body.cancel(); } catch(e) {}
   return {s: r.status, cr: cr}; } catch (e) { return {s: 0, cr: null}; } }"""
+JS_TEXT = """async (urls) => Promise.all(urls.map(async (u) => {
+  try { const r = await fetch(u, {cache: 'no-store'}); return r.ok ? await r.text() : ''; } catch (e) { return ''; } }))"""
 JS_PAUSE = "() => document.querySelectorAll('video,audio').forEach(v => { try { v.pause(); } catch(e) {} })"
 
 
@@ -248,6 +250,26 @@ def sniff(url, stage, on_ready=None):
                             bodies[u] = t
                 except Exception:
                     pass
+            # quality playlists the player never opened: read them through the page itself,
+            # so every quality gets its duration and size even when the site blocks plain requests
+            for mu, mt in list(bodies.items()):
+                if "#EXT-X-STREAM-INF" not in mt:
+                    continue
+                vs, _ = parse_master(mt, mu)
+                missing = [v["url"] for v in vs if v["url"] not in bodies][:12]
+                if not missing:
+                    continue
+                fr = frame_of.get(mu) or page.main_frame
+                try:
+                    texts = fr.evaluate(JS_TEXT, missing) or []
+                except Exception:
+                    try:
+                        texts = page.main_frame.evaluate(JS_TEXT, missing) or []
+                    except Exception:
+                        texts = []
+                for vu, t in zip(missing, texts):
+                    if t and "#EXTM3U" in t:
+                        bodies[vu] = t
             for u in order:
                 if found[u]["kind"] == "file" and not on_ready:
                     fr = frame_of.get(u) or page.main_frame
@@ -453,7 +475,49 @@ def format_sizes(fmts, dur):
         cur = sizes.get(str(h))
         if not cur or b > cur["b"]:
             sizes[str(h)] = {"b": int(b), "a": ap}
+    # heights still unknown (or only estimated): ask the server for the real file size
+    want = {}
+    for f in fmts:
+        h = f.get("height")
+        if (not h or f.get("vcodec") == "none" or not f.get("url")
+                or (f.get("protocol") or "https") not in ("https", "http")):
+            continue
+        cur = sizes.get(str(h))
+        if cur and not cur["a"]:
+            continue
+        if str(h) not in want or (f.get("tbr") or 0) > (want[str(h)].get("tbr") or 0):
+            want[str(h)] = f
+    if want:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            res = dict(zip(want.keys(), ex.map(lambda f: http_size(f["url"], f.get("http_headers")), want.values())))
+        for h, b in res.items():
+            if b:
+                f = want[h]
+                if f.get("acodec") == "none" and best_audio:
+                    ab, _ = fsize(best_audio)
+                    b += ab or 0
+                sizes[h] = {"b": b, "a": False}
     return sizes
+
+
+def http_size(url, headers=None):
+    try:
+        import requests
+        h = dict(headers or {})
+        h.setdefault("User-Agent", UA())
+        h["Range"] = "bytes=0-0"
+        r = requests.get(url, headers=h, timeout=15, stream=True)
+        cr, cl, st = r.headers.get("Content-Range", ""), r.headers.get("Content-Length"), r.status_code
+        r.close()
+        m = re.search(r"/(\d+)$", cr)
+        if st == 206 and m:
+            return int(m.group(1))
+        if st == 200 and cl and int(cl) > 100_000:
+            return int(cl)
+    except Exception:
+        pass
+    return None
 
 
 def probe_ytdlp(url):
