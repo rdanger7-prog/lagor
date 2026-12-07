@@ -1,0 +1,13 @@
+name = "lagor"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+workers_dev = true
+keep_vars = true
+
+[[durable_objects.bindings]]
+name = "LAGOR"
+class_name = "LagorDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LagorDO"]
