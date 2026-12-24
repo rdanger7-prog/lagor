@@ -10,9 +10,11 @@ Usage (from the workflow):
   python3 runner/lagor.py          -> do the job
   python3 runner/lagor.py failed   -> tell the panel the GitHub job crashed
 """
+import hashlib
 import json
 import math
 import os
+import random
 import re
 import secrets
 import shutil
@@ -25,7 +27,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -65,6 +67,7 @@ NO_RETRY = re.compile(r"unavailable|private video|sign in|not a bot|members-only
                       r"drm protected|HTTP Error 404|HTTP Error 410|not enough space", re.I)
 
 JOB, CFG, BOT_TOKEN, STORE, COOKIES = {}, {}, "", "", ""
+UPLOAD_LOCK_HELD = False
 SECRETS = set()
 PROCS = []
 STOP = threading.Event()
@@ -251,7 +254,32 @@ def url_basename(url):
 
 
 # ---------------------------------------------------------------- Telegram storage (same layout as demonfile2link)
-def bot_call(method, data=None, files=None, tries=6):
+def sleep_interruptible(seconds):
+    end = time.time() + max(0.0, float(seconds))
+    while True:
+        if STOP.is_set():
+            raise RuntimeError("stopped")
+        left = end - time.time()
+        if left <= 0:
+            return
+        time.sleep(min(1.0, left))
+
+
+def tg_permanent(msg):
+    return bool(re.search(
+        r"unauthorized|forbidden|chat not found|bot was blocked|bot is not a member|"
+        r"have no rights|invalid bot token|bot token.*invalid", str(msg), re.I))
+
+
+def bot_call(method, data=None, files=None, tries=8):
+    """Telegram Bot API call with flood-aware backoff.
+
+    Transient failures (network, 429/flood, 5xx) are retried with growing
+    delays; only clearly permanent errors (bad token/chat/rights) give up
+    early. Callers that upload pieces add their own resume rounds on top, so
+    a piece that still fails here is retried later instead of failing the
+    whole job and forcing a fresh download.
+    """
     import requests
     last = ""
     for attempt in range(tries):
@@ -262,30 +290,125 @@ def bot_call(method, data=None, files=None, tries=6):
             j = r.json()
         except Exception as e:
             last = redact(repr(e))[:200]
-            time.sleep(3)
+            if attempt + 1 < tries:
+                sleep_interruptible(min(60, 3 * 2 ** attempt) + random.uniform(0, 2))
             continue
         if j.get("ok"):
             return j["result"]
         retry = (j.get("parameters") or {}).get("retry_after")
         last = j.get("description", str(j))[:200]
         if retry:
+            wait = min(int(retry) + 1, 900)
             log(f"[telegram] {method}: flood wait {retry}s")
-            time.sleep(retry + 1)
+            if attempt + 1 < tries:
+                sleep_interruptible(wait + random.uniform(0, 2))
             continue
-        if r.status_code in (400, 401, 403, 404):
+        if r.status_code in (400, 401, 403, 404) or tg_permanent(last):
             break
-        time.sleep(3)
-    raise UserError(f"Telegram {method} failed: {last}")
+        if attempt + 1 < tries:
+            sleep_interruptible(min(60, 3 * 2 ** attempt) + random.uniform(0, 2))
+    raise UserError(f"Telegram {method} failed: {last}", retry=not tg_permanent(last))
+
+
+def acquire_upload(name):
+    """Wait for the panel-wide upload turn.
+
+    Only one runner uploads to the Telegram storage channel at a time, no
+    matter how many downloads run in parallel. Other runners keep their
+    downloaded file on disk and wait here (heartbeats keep flowing through
+    Reporter), instead of flooding the bot/channel together and erroring.
+    Returns False when an older panel without the lock endpoint answers, so
+    a mixed-version rollout still uploads instead of deadlocking.
+    """
+    global UPLOAD_LOCK_HELD
+    while True:
+        if STOP.is_set():
+            raise RuntimeError("stopped")
+        if time.time() > DEADLINE - 600:
+            raise UserError("Timed out waiting for the upload turn; the download is kept "
+                            "in the panel queue and will resume automatically")
+        r = hook("/hook/upload-acquire", {}, tries=2, timeout=15)
+        if r.get("ok"):
+            UPLOAD_LOCK_HELD = True
+            return True
+        if r.get("stop"):
+            stop_now()
+        if not r:
+            log("[upload] panel has no upload lock yet; uploading without it")
+            return False
+        REP.set(phase="upload", stage=f"Waiting for upload turn ({name})...")
+        wait = r.get("wait") or 15
+        sleep_interruptible(max(5, min(20, float(wait))) + random.uniform(0, 3))
+
+
+def release_upload():
+    global UPLOAD_LOCK_HELD
+    if not UPLOAD_LOCK_HELD:
+        return
+    UPLOAD_LOCK_HELD = False
+    hook("/hook/upload-release", {}, tries=2, timeout=15)
 
 
 def upload_file(path, folder, done_before, grand_total, meter):
-    """Post one file to the storage channel in pieces, then register it in the panel."""
+    """Post one file to the storage channel in pieces, then register it.
+
+    Every uploaded piece is checkpointed in the panel as soon as it lands.
+    If Telegram errors mid-upload, only the missing pieces are retried --
+    in this same run while the downloaded file is still on disk, and on a
+    later attempt from the checkpoint -- never the whole download again.
+    """
     size = path.stat().st_size
     name = path.name
     n = max(1, math.ceil(size / CHUNK))
     out = [None] * n
-    sent = {"bytes": 0}
+    src = JOB.get("url") or JOB.get("title") or ""
+    fp = hashlib.sha256(f"{ID}|{src}|{folder}|{name}|{size}|{CHUNK}".encode()).hexdigest()[:24]
+    key = f"{ID}:{fp}"
+
+    def expected(i):
+        return min(CHUNK, size - i * CHUNK)
+
+    state = hook("/hook/upload-state",
+                 {"key": key, "name": name, "folder": folder, "size": size, "chunk": CHUNK},
+                 tries=4, timeout=15)
+    for k, v in (state.get("pieces") or {}).items():
+        try:
+            i = int(k)
+            if 0 <= i < n and v and str(v[0]) and int(v[2]) == expected(i):
+                out[i] = (str(v[0]), int(v[1]), int(v[2]))
+        except Exception:
+            continue
+    resumed = sum(1 for x in out if x)
+    if resumed:
+        log(f"[upload] {name}: resuming, {resumed}/{n} pieces already in Telegram")
+    sent = {"bytes": sum(x[2] for x in out if x)}
     lock = threading.Lock()
+    manifest_state = state.get("manifest") or {}
+    mfid = str(manifest_state.get("mfid") or "")
+    mpath = str(manifest_state.get("mpath") or "")
+    manifest_mid = int(manifest_state.get("mid") or 0)
+
+    def progress(stage=None):
+        with lock:
+            done = done_before + sent["bytes"]
+            sp = meter(done)
+            REP.set(phase="upload",
+                    stage=stage or f"Uploading to Telegram ({sum(1 for x in out if x)}/{n} pieces)",
+                    done=done, total=grand_total, speed=sp, eta=eta(grand_total, done, sp),
+                    pct=done * 100 / grand_total if grand_total else None)
+
+    def checkpoint_piece(i):
+        return bool(hook("/hook/upload-piece",
+                         {"key": key, "name": name, "folder": folder, "size": size,
+                          "chunk": CHUNK, "chat": STORE, "index": i, "piece": list(out[i])},
+                         tries=3, timeout=15))
+
+    def checkpoint_all():
+        pieces = {str(i): list(out[i]) for i in range(n) if out[i]}
+        return bool(hook("/hook/upload-piece",
+                         {"key": key, "name": name, "folder": folder, "size": size,
+                          "chunk": CHUNK, "chat": STORE, "pieces": pieces},
+                         tries=4, timeout=15))
 
     def send_one(i):
         with open(path, "rb") as f:
@@ -293,39 +416,113 @@ def upload_file(path, folder, done_before, grand_total, meter):
             data = f.read(CHUNK)
         m = bot_call("sendDocument", {"chat_id": STORE, "disable_notification": "true",
                                       "disable_content_type_detection": "true"},
-                     {"document": (f"{i:04d}.bin", data, "application/octet-stream")})
-        out[i] = (m["document"]["file_id"], m["message_id"], m["document"].get("file_size") or len(data))
-        with lock:
-            sent["bytes"] += len(data)
-            done = done_before + sent["bytes"]
-            sp = meter(done)
-            REP.set(phase="upload", stage=f"Uploading to Telegram ({sum(1 for x in out if x)}/{n} pieces)",
-                    done=done, total=grand_total, speed=sp, eta=eta(grand_total, done, sp),
-                    pct=done * 100 / grand_total if grand_total else None)
+                     {"document": (f"{i:04d}.bin", data, "application/octet-stream")}, tries=4)
+        return (m["document"]["file_id"], m["message_id"],
+                m["document"].get("file_size") or len(data))
 
-    with ThreadPoolExecutor(4) as pool:
-        list(pool.map(send_one, range(n)))
-    with ThreadPoolExecutor(8) as pool:
-        paths = list(pool.map(lambda c: bot_call("getFile", {"file_id": c[0]})["file_path"], out))
-    exp = int(time.time() + KEEP_HOURS * 3600) if KEEP_HOURS else 4102444800
-    manifest = {"v": 1, "n": name, "s": size, "c": CHUNK, "e": exp,
-                "p": [[p, c[0], c[2]] for p, c in zip(paths, out)]}
-    mres = bot_call("sendDocument", {"chat_id": STORE, "disable_notification": "true",
-                                     "disable_content_type_detection": "true"},
-                    {"document": ("manifest.json", json.dumps(manifest).encode(), "application/json")})
-    mfid = mres["document"]["file_id"]
-    mpath = bot_call("getFile", {"file_id": mfid})["file_path"]
-    r = hook("/hook/file", {"file": {"name": name, "folder": folder, "size": size, "mfid": mfid, "mpath": mpath,
-                                     "ids": [c[1] for c in out] + [mres["message_id"]], "chat": STORE, "exp": exp}},
-             tries=6)
-    if not r:
-        raise UserError("Could not register the uploaded file in the panel")
-    log(f"[upload] {name}: {human(size)} in {n} pieces")
+    progress()
+    round_no = 0
+    while True:
+        missing = [i for i in range(n) if not out[i]]
+        if not missing:
+            break
+        failures = []
+        permanent = None
+        # Two pieces in flight at most, and the panel lock guarantees this
+        # runner is the only uploader: no more multi-job upload floods.
+        with ThreadPoolExecutor(2) as pool:
+            futs = {pool.submit(send_one, i): i for i in missing}
+            for fut in as_completed(futs):
+                i = futs[fut]
+                try:
+                    out[i] = fut.result()
+                except Exception as e:
+                    failures.append((i, e))
+                    if tg_permanent(e):
+                        permanent = e
+                    continue
+                with lock:
+                    sent["bytes"] += out[i][2]
+                if not checkpoint_piece(i):
+                    log(f"[upload] piece {i + 1}/{n} uploaded; checkpoint will be re-sent")
+                progress()
+        if permanent is not None:
+            raise UserError(str(permanent), retry=False)
+        missing = [i for i in range(n) if not out[i]]
+        if not missing:
+            break
+        done_pieces = n - len(missing)
+        if time.time() > DEADLINE - 300:
+            raise UserError(f"Upload interrupted at {done_pieces}/{n} pieces; progress is "
+                            "saved and the resume uploads only the missing pieces")
+        wait = min(60, 10 * 2 ** round_no) + random.uniform(0, 5)
+        round_no += 1
+        log(f"[upload] {len(failures)} piece(s) failed "
+            f"({failures[0][1] if failures else 'unknown'}); "
+            f"resuming missing pieces in {wait:.0f}s, no re-download")
+        progress(stage=f"Upload interrupted ({done_pieces}/{n} pieces saved). "
+                       f"Resuming missing pieces in {wait:.0f}s...")
+        sleep_interruptible(wait)
+
+    # Finalize (paths -> manifest -> register) with its own resume rounds:
+    # pieces are already in Telegram, so a failure here must never send the
+    # job back to downloading.
+    round_no = 0
+    while True:
+        try:
+            checkpoint_all()
+            with ThreadPoolExecutor(3) as pool:
+                paths = list(pool.map(
+                    lambda c: bot_call("getFile", {"file_id": c[0]}, tries=8)["file_path"], out))
+            exp = int(time.time() + KEEP_HOURS * 3600) if KEEP_HOURS else 4102444800
+            if not mfid:
+                manifest = {"v": 1, "n": name, "s": size, "c": CHUNK, "e": exp,
+                            "p": [[p, c[0], c[2]] for p, c in zip(paths, out)]}
+                mres = bot_call("sendDocument",
+                                {"chat_id": STORE, "disable_notification": "true",
+                                 "disable_content_type_detection": "true"},
+                                {"document": ("manifest.json", json.dumps(manifest).encode(),
+                                              "application/json")}, tries=8)
+                mfid = mres["document"]["file_id"]
+                manifest_mid = mres["message_id"]
+                mpath = ""
+                hook("/hook/upload-manifest",
+                     {"key": key, "manifest": {"mfid": mfid, "mpath": mpath, "mid": manifest_mid}},
+                     tries=3, timeout=15)
+            if not mpath:
+                mpath = bot_call("getFile", {"file_id": mfid}, tries=8)["file_path"]
+                hook("/hook/upload-manifest",
+                     {"key": key, "manifest": {"mfid": mfid, "mpath": mpath, "mid": manifest_mid}},
+                     tries=3, timeout=15)
+            ids = [c[1] for c in out] + ([manifest_mid] if manifest_mid else [])
+            r = hook("/hook/file",
+                     {"file": {"name": name, "folder": folder, "size": size, "mfid": mfid,
+                               "mpath": mpath, "ids": ids, "chat": STORE, "exp": exp,
+                               "upload_key": key}},
+                     tries=8)
+            if not r:
+                raise UserError("Could not register the uploaded file in the panel")
+            break
+        except Exception as e:
+            if STOP.is_set():
+                raise
+            if tg_permanent(e):
+                raise UserError(str(e), retry=False)
+            if time.time() > DEADLINE - 180:
+                raise UserError(f"Upload finished ({n}/{n} pieces in Telegram) but registering "
+                                "it was interrupted; the resume reuses the saved pieces")
+            wait = min(60, 10 * 2 ** round_no) + random.uniform(0, 5)
+            round_no += 1
+            log(f"[upload] finalizing interrupted ({e}); retrying in {wait:.0f}s, pieces are saved")
+            progress(stage=f"Upload saved ({n}/{n} pieces). Finishing registration in {wait:.0f}s...")
+            sleep_interruptible(wait)
+    log(f"[upload] {name}: {human(size)} in {n} pieces"
+        + (f" ({resumed} resumed)" if resumed else ""))
     return size
 
 
 def upload_all(items):
-    """items: [(path, folder)]"""
+    """items: [(path, folder)] -- uploaded one file at a time, panel-wide."""
     items = [(p, f) for p, f in items if p.exists() and p.is_file()]
     empty = [p for p, _ in items if p.stat().st_size == 0]
     items = [(p, f) for p, f in items if p.stat().st_size > 0]
@@ -334,11 +531,16 @@ def upload_all(items):
     if not items:
         raise UserError("The download produced no file")
     total = sum(p.stat().st_size for p, _ in items)
-    REP.set(phase="upload", stage="Uploading to Telegram...", done=0, total=total, speed=0, eta=None, pct=0)
+    REP.set(phase="upload", stage="Waiting for upload turn...", done=0, total=total,
+            speed=0, eta=None, pct=0)
     meter = Meter()
     done = 0
     for p, folder in items:
-        done += upload_file(p, folder, done, total, meter)
+        acquire_upload(p.name)
+        try:
+            done += upload_file(p, folder, done, total, meter)
+        finally:
+            release_upload()
         p.unlink(missing_ok=True)
     return total
 
